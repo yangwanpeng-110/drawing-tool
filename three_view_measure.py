@@ -21,10 +21,12 @@
 12. 每字段标 source：annotated=图上标注 / pixel_measured=像素量测估算，不混冒
 13. 尺寸线与标注文字从轮廓掩膜剔除，不污染视图分割
 14. 黑底 CAD 图自动反色（灰度中位数判底色，量测与 OCR 同步反色）
-15. 整页图纸：右下标题栏框剔除（不算视图、栏内数字不配线）；
-    投影分割除空白带外认低占用谷值带（中心线/延长线穿过间隙也能切）
-16. 总长取共识长轴：各视图长轴（宽/高取大）像素×比例，与最大标注
-    接近（75%~150%）时以标注为准，不取错误小视图的宽
+15. 整页图纸：图框四边长线剔除+框外清零（图集图框占用0.85-0.88，
+    旧88%门槛剔不净会整页填实）、右下标题栏/右上参数表剔除
+    （不算视图、栏内数字不配线）；投影分割认低占用谷值带
+16. 总长标注优先：已配线最大标注（比例离群者除外）与像素长轴
+    吻合、或视图长轴互相矛盾像素不可信时，以标注/最大直径为准；
+    孔距/中心距（无内层佐证、明显小于像素长轴）不冒充总长
 
 依赖：numpy, scipy, Pillow；OCR 可选 rapidocr-onnxruntime（无 OpenCV 也能跑）
 用法：
@@ -89,10 +91,29 @@ def saturated_mask(path: str):
 
 
 def _strip_frame(mask: np.ndarray) -> np.ndarray:
-    """剔整页图框：外围10%内横贯>88%页面的长线（真图框贴边且几乎
-    贯穿整页；视图顶边/侧边占用远低于此，不能误剔否则轮廓填漏）。"""
+    """剔整页图框。图集整页图框占用率只有0.85-0.88（图框内缩、
+    标题栏占底边一段），旧>88%门槛剔不净，图框围成的整页被
+    fill_holes 填实（掩膜占比0.70）、视图分割全失效。
+    新判据：外围15%内占用>70%的长线，四边中至少三边命中才认
+    图框并整边剔除（裁剪图视图边最多命中一两边，不误剔）；
+    命中不足三边时退回旧>88%单边剔除。"""
     h, w = mask.shape
+    top = [y for y in range(int(h * 0.15)) if mask[y].mean() > 0.70]
+    bot = [y for y in range(int(h * 0.85), h) if mask[y].mean() > 0.70]
+    left = [x for x in range(int(w * 0.15)) if mask[:, x].mean() > 0.70]
+    right = [x for x in range(int(w * 0.85), w) if mask[:, x].mean() > 0.70]
     out = mask.copy()
+    if sum(bool(s) for s in (top, bot, left, right)) >= 3:
+        for y in top + bot:
+            out[max(0, y - 3):y + 4] = False
+        for x in left + right:
+            out[:, max(0, x - 3):x + 4] = False
+        # 图框外（图名/页码）不算视图，整片清掉防连通
+        if top: out[:max(top) + 1] = False
+        if bot: out[min(bot):] = False
+        if left: out[:, :max(left) + 1] = False
+        if right: out[:, min(right):] = False
+        return out
     for y in list(range(int(h * 0.10))) + list(range(int(h * 0.90), h)):
         if mask[y].mean() > 0.88:
             out[max(0, y - 2):y + 3] = False
@@ -230,7 +251,7 @@ def filter_title_blocks(boxes: list[tuple], shape) -> tuple[list, list]:
     for b in boxes:
         x0, y0, x1, y1 = [int(v) for v in b]
         w, h = x1 - x0, y1 - y0
-        if (x1 > 0.90 * W and y1 > 0.88 * H and y0 > 0.70 * H
+        if (x1 > 0.85 * W and y1 > 0.88 * H and y0 > 0.70 * H
                 and h < 0.20 * H and w > 2.2 * h):
             removed.append((x0, y0, x1, y1))
         else:
@@ -371,8 +392,11 @@ def station_profile(view: View, n: int, win_ratio: float = 0.01):
         cx = int(round(i * (view.w - 1) / n))
         lo, hi = max(0, cx - win), min(view.w, cx + win + 1)
         t = top[lo:hi]; b = bot[lo:hi]
-        tops.append(float(np.nanmedian(t)) if np.isfinite(t).any() else np.nan)
-        bots.append(float(np.nanmedian(b)) if np.isfinite(b).any() else np.nan)
+        # 窗口内取近极值百分位而非中位数：底座/法兰耳等窄峰值只占
+        # 窗口少数列，中位数会把峰值抹掉（complex2 底座宽102量成84）；
+        # 10/90 百分位仍抗单列尺寸框/引出线干扰
+        tops.append(float(np.nanpercentile(t, 10)) if np.isfinite(t).any() else np.nan)
+        bots.append(float(np.nanpercentile(b, 90)) if np.isfinite(b).any() else np.nan)
     return np.array(tops), np.array(bots)
 
 
@@ -525,6 +549,10 @@ def parse_dimension_text(text: str):
     m = re.search(r"(?<![0-9.])0(\d{2,3}(?:\.\d+)?)(?![0-9])", t)
     if m:
         return {"value": float(m.group(1)), "kind": "diameter", "count": count}
+    # 斜引出 Ø 常误读为 p/P/q（压盘 Ø306 读成 p306）
+    m = re.fullmatch(r"[pPqQ]\s*(\d{2,3}(?:\.\d+)?)", t)
+    if m:
+        return {"value": float(m.group(1)), "kind": "diameter", "count": count}
     m = re.search(r"(?:SR|R)\s*(" + _NUM + r")", t, re.I)
     if m:
         v = parse_number_token(m.group(1))
@@ -573,12 +601,15 @@ def ocr_numbers(path: str):
     gray_img = base.convert("L")
     enhanced = ImageOps.autocontrast(gray_img, cutoff=1).filter(
         ImageFilter.UnsharpMask(radius=2, percent=180, threshold=2)).convert("RGB")
-    passes = [(base, lambda x, y: (x, y), factor),
-              (enhanced, lambda x, y: (x, y), factor),
-              (base.rotate(-90, expand=True), lambda x, y: (y, H - 1 - x), factor),
-              (base.rotate(90, expand=True), lambda x, y: (W - 1 - y, x), factor)]
+    # 提速：必跑原图+增强+双旋转4遍；分块/5倍放大是补漏遍，
+    # 前4遍已读到>=10个尺寸数字时跳过。增强遍不能省：complex1
+    # 总长615/578只在增强遍读出，省掉回归即挂（实测）。
+    passes = [(base, lambda x, y: (x, y), factor, False),
+              (enhanced, lambda x, y: (x, y), factor, False),
+              (base.rotate(-90, expand=True), lambda x, y: (y, H - 1 - x), factor, False),
+              (base.rotate(90, expand=True), lambda x, y: (W - 1 - y, x), factor, False)]
     if max(W, H) < 1000:      # 小图再加一遍更大放大，字太小3倍仍糊
-        passes.append((enhanced, lambda x, y: (x, y), 5))
+        passes.append((enhanced, lambda x, y: (x, y), 5, True))
     if max(W, H) >= 2000:
         # 整页大图小字整图 OCR 漏读（medium1 只读出2个），2x2 分块
         # 重叠200px 放大2倍再读，坐标映射回原图后统一去重
@@ -587,9 +618,34 @@ def ocr_numbers(path: str):
                 x0, y0 = ix * W // 2, iy * H // 2
                 tile = base.crop((x0, y0, min(W, x0 + W // 2 + 200),
                                   min(H, y0 + H // 2 + 200)))
-                passes.append((tile, (lambda ox, oy: lambda x, y: (x + ox, y + oy))(x0, y0), 2))
+                passes.append((tile, (lambda ox, oy: lambda x, y: (x + ox, y + oy))(x0, y0), 2, True))
+    # 斜引出标注遍：Ø90/Ø306 沿引出线斜排，0/90°遍漏读。2x2分块
+    # ±25°旋转放大重读（整图旋转读不出，分块3倍才读出，实测），
+    # 只采信 diameter/radius（斜排多为引出特征标注），防斜读垃圾
+    # 数字污染配线。坐标逆变换：旋转图点->分块->原图。
+    import math as _math
+    for ang in (25, -25):
+        th = _math.radians(ang)
+        for iy in range(2):
+            for ix in range(2):
+                x0, y0 = ix * W // 2, iy * H // 2
+                tile = base.crop((x0, y0, min(W, x0 + W // 2 + 150),
+                                  min(H, y0 + H // 2 + 150)))
+                rot = tile.rotate(ang, expand=True, fillcolor=(255, 255, 255))
+                tw, thh, rw, rh = tile.width, tile.height, rot.width, rot.height
+                def _back(x, y, ox=x0, oy=y0, tw=tw, thh=thh, rw=rw, rh=rh,
+                          th=th):
+                    dx, dy = x - rw / 2, y - rh / 2
+                    return (dx * _math.cos(th) - dy * _math.sin(th) + tw / 2 + ox,
+                            dx * _math.sin(th) + dy * _math.cos(th) + thh / 2 + oy)
+                tf = 3 if max(tw, thh) < 900 else 2 if max(tw, thh) < 1400 else 1
+                passes.append((rot, _back, tf, False, True))
     out = []
-    for img, back, factor in passes:
+    for _pass in passes:
+        img, back, factor, conditional = _pass[:4]
+        diag = len(_pass) > 4 and _pass[4]
+        if conditional and sum(1 for o in out if o["value"] is not None) >= 10:
+            continue
         try:
             big = img.resize((img.width * factor, img.height * factor),
                              Image.LANCZOS) if factor > 1 else img
@@ -610,6 +666,10 @@ def ocr_numbers(path: str):
                         continue
                 if parsed["value"] is not None and not parsed["value"]:
                     continue
+                if diag and (parsed["kind"] not in ("diameter", "radius")
+                             or not parsed["value"] or parsed["value"] < 10
+                             or conf < 0.65):
+                    continue       # 斜向遍只补引出 Ø/R，不收斜读垃圾
                 pts = np.asarray(box, float) / factor
                 pts = np.array([back(x, y) for x, y in pts])
                 entry = {"value": parsed["value"], "kind": parsed["kind"],
@@ -680,7 +740,7 @@ def ocr_numbers(path: str):
             if any(_dup(q) for q in picked):
                 continue
             picked.append(ln)
-            if len(picked) >= 20:
+            if len(picked) >= 10:   # 只重读最长10条线
                 break
         for ln in picked:
             if ln["orient"] == "h":
@@ -696,6 +756,8 @@ def ocr_numbers(path: str):
                          (crop.rotate(90, expand=True), box[0], box[1], True)]
             cands = []
             for crop, ox, oy, rotated in crops:
+                if cands and rotated:
+                    break          # 竖条带一向已读到，不再反向重读
                 factor = 3 if max(crop.size) < 1400 else 2
                 big = crop.resize((crop.width * factor, crop.height * factor),
                                   Image.LANCZOS)
@@ -876,14 +938,23 @@ def find_dimension_lines_near(raw: np.ndarray, numbers, filled=None):
     v_segs = _cluster_segments(
         [(x, s, e) for x in range(work.shape[1]) for s, e in _runs(work[:, x], 8)])
 
+    # 交叉查询按坐标建索引：旧版每候选扫全部段，整页图段数上万时
+    # 是分钟级瓶颈；只查跨度范围内的坐标
+    from collections import defaultdict
+    v_by_x, h_by_y = defaultdict(list), defaultdict(list)
+    for x, s, e in v_segs:
+        v_by_x[x].append((s, e))
+    for y, s, e in h_segs:
+        h_by_y[y].append((s, e))
+
     def crossings_h(y, x0, x1):
         """穿过水平线 y 的垂直段 x 位置（延长线），须伸出线外>=8px"""
-        return sorted({x for x, s, e in v_segs
-                       if x0 - 2 <= x <= x1 + 2 and s <= y - 8 and e >= y + 3})
+        return [x for x in range(x0 - 2, x1 + 3)
+                if any(s <= y - 8 and e >= y + 3 for s, e in v_by_x.get(x, ()))]
 
     def crossings_v(x, y0, y1):
-        return sorted({y for y, s, e in h_segs
-                       if y0 - 2 <= y <= y1 + 2 and s <= x - 8 and e >= x + 3})
+        return [y for y in range(y0 - 2, y1 + 3)
+                if any(s <= x - 8 and e >= x + 3 for s, e in h_by_y.get(y, ()))]
 
     def inside_frac(orient, coord, s, e):
         if filled is None:
@@ -892,6 +963,7 @@ def find_dimension_lines_near(raw: np.ndarray, numbers, filled=None):
         return float(seg.mean()) if seg.size else 0.0
 
     lines = []
+    _merged_cache = {}   # tw 相同标注共用合并段，旧版每标注重合并全部段
     for num in numbers:
         if num["kind"] != "linear":
             continue
@@ -901,7 +973,10 @@ def find_dimension_lines_near(raw: np.ndarray, numbers, filled=None):
         max_perp = max(90, 3 * th)            # 文字到尺寸线的垂直距离上限
         cands = []
         for orient, segs in (("h", h_segs), ("v", v_segs)):
-            merged = _merge_gaps(segs, max_gap=tw + 30)
+            key = (orient, tw)
+            if key not in _merged_cache:
+                _merged_cache[key] = _merge_gaps(segs, max_gap=tw + 30)
+            merged = _merged_cache[key]
             for coord, s, e in merged:
                 if e - s < 25:
                     continue
@@ -1228,6 +1303,32 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
                 numbers = kept_nums
         if title_boxes:
             warnings.append("已剔除右下标题栏框，不当作视图")
+        # 右上参数表（齿轮参数表）：格线密集的框，表内数字（齿数/
+        # 中心距等）配到格线会污染比例共识（齿轮 scale 误定0.88），
+        # 与标题栏同法剔除。判据：右上区+横格线>=8+竖格线>=3+表内数字>=5，
+        # 普通视图横贯线远少于此
+        raw0 = line_mask(gray)
+        H0, W0 = gray.shape
+        table_boxes = []
+        for b in probe0:
+            x0, y0, x1, y1 = [int(v) for v in b]
+            if x0 < 0.55 * W0 or y1 > 0.65 * H0 or x1 - x0 < 200 or y1 - y0 < 80:
+                continue
+            sub = raw0[y0:y1, x0:x1]
+            n_in = sum(1 for n in numbers
+                       if x0 <= n["center"][0] <= x1
+                       and y0 <= n["center"][1] <= y1)
+            if (sub.mean(1) > 0.75).sum() >= 8 and \
+                    (sub.mean(0) > 0.75).sum() >= 3 and n_in >= 5:
+                table_boxes.append((x0, y0, x1, y1))
+        if table_boxes:
+            title_boxes = title_boxes + table_boxes
+            before = len(numbers)
+            numbers = [n for n in numbers if not any(
+                b[0] <= n["center"][0] <= b[2] and b[1] <= n["center"][1] <= b[3]
+                for b in table_boxes)]
+            warnings.append(f"已剔除右上参数表框{len(table_boxes)}个及表内"
+                            f" {before-len(numbers)} 个数字，不参与尺寸配线")
     # 技术要求文字块：其区域内数字（标准号/年份/硬度）不参与配线
     for lab in [n for n in numbers if "技术要求" in n["text"]]:
         lx, ly = lab["center"]
@@ -1239,6 +1340,12 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
         if len(numbers) < before:
             warnings.append(f"已剔除技术要求区内 {before-len(numbers)} 个数字，"
                             "不参与尺寸配线")
+    # 图框外页码（左下/右下角裸数字，如曲柄109/压盘84）不参与配线，
+    # 否则页码配上长线冒充最大标注
+    _H0, _W0 = gray.shape
+    numbers = [n for n in numbers if not (
+        n["kind"] == "linear" and n["center"][1] > 0.92 * _H0 and
+        (n["center"][0] > 0.88 * _W0 or n["center"][0] < 0.12 * _W0))]
     section_labels = [n for n in numbers if n["kind"] == "section"]
     if len(section_labels) >= 2:
         warnings.append("检出多个剖视/向视标记（"
@@ -1522,13 +1629,33 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
             return v.w if d["orient"] == "h" else v.h
         # 跨度接近视图全宽，或跨度>=65%且有同向内层标注>=75%佐证
         # （总长+内层尺寸成对出现；孔距/中心距无此佐证）
-        overall = [d["value_mm"] for d in dims
+        # 比例离群标注（配错线/救援错）不参与总长判定
+        dims_ok = [d for d in dims
+                   if abs(d["implied_scale"] - scale) / scale <= 0.15]
+        if dims_ok:
+            annot_max = max(d["value_mm"] for d in dims_ok)
+        overall = [d["value_mm"] for d in dims_ok
                    if d["span_px"] >= 0.90 * _extent(d) or
                    (d["span_px"] >= 0.65 * _extent(d) and any(
                        o is not d and o["orient"] == d["orient"] and
-                       o["value_mm"] >= 0.75 * d["value_mm"] for o in dims))]
+                       o["value_mm"] >= 0.75 * d["value_mm"] for o in dims_ok))]
         annot_overall = max(overall, default=None)
-        if annot_overall and annot_overall >= 0.70 * pixel_length:
+        # 注：跨度>=85%视图宽不能单独认总长——连杆中心距270跨度
+        # 占视图92%（框已裁贴轮廓），曾误认总长。overall 须有
+        # 内层标注佐证或跨度>=90%且与像素接近，见下门槛。
+        # 最大已配标注与像素长轴吻合（>=94%）时它就是总长，
+        # 优先于次方向的强总长（阀体168/176=95%）；连杆中心距
+        # 270/295=92%不触发，孔距115/160=72%不触发
+        if annot_max and annot_max >= 0.94 * pixel_length:
+            annot_overall = annot_max
+        if annot_overall and annot_overall >= 0.70 * pixel_length and \
+                not (annot_overall < 0.94 * pixel_length and
+                     annot_overall == annot_max and
+                     not any(o is not max(dims_ok, key=lambda d: d["value_mm"])
+                             and o["value_mm"] >= 0.75 * annot_overall
+                             for o in dims_ok)):
+            # 上式排除：最大标注无内层佐证且明显小于像素长轴
+            # （连杆中心距270 vs 像素295）不认总长，走像素估算
             annot_max = annot_overall
             length_mm = annot_max
             length_source = "annotated"
@@ -1536,11 +1663,77 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
                 warnings.append(f"总长取最大标注 {annot_max:g}mm"
                                 f"（像素长轴估算 {pixel_length:.0f}mm）")
         else:
-            length_mm = pixel_length
-            if annot_max:
-                warnings.append(f"最大标注 {annot_max:g}mm 小于像素长轴估算 "
-                                f"{pixel_length:.0f}mm（多为孔距/中心距），"
-                                "总长按像素长轴估算")
+            # 视图长轴互相矛盾（偏差>15%）时像素长轴不可信：框含
+            # 标注区撑大（图册手轮/压盘/传动箱像素偏大20-40%），
+            # 改取最大已配标注/最大直径特征。长轴一致时像素可信，
+            # 孔距115/中心距270不冒充（轴承座/连杆实测）。
+            feat_diam = max((n["value"] for n in numbers
+                             if n["kind"] == "diameter" and n["value"]),
+                            default=None)
+            candidate = max(annot_max or 0, feat_diam or 0) or None
+            # 扇形/曲柄类总长标注推导：大半径 R（扇面）+ 中心距 D +
+            # 远端凸台半径 d/2，像素长轴被角度标注弧/引出线撑大
+            # （曲柄 R100+80+Ø34/2=197，像素214）。几何对齐校验：
+            # R 文字与 D 尺寸线同轴、Ø 文字长轴坐标对齐 D 远端点，
+            # 推导值须在像素长轴 85%~102% 内才采信，不凭空拼数。
+            _derived = None
+            for _rn in numbers:
+                if _rn["kind"] != "radius" or not _rn["value"] or \
+                        _rn["value"] < 0.4 * pixel_length:
+                    continue
+                for _d in dims_ok:
+                    _ln = _d["line"]
+                    if _d["orient"] == "h":
+                        _axis_ok = abs(_rn["center"][1] - _ln["y0"]) <= 40
+                        _ends = (_ln["x0"], _ln["x1"])
+                        _rpos = _rn["center"][0]
+                    else:
+                        _axis_ok = abs(_rn["center"][0] - _ln["x0"]) <= 40
+                        _ends = (_ln["y0"], _ln["y1"])
+                        _rpos = _rn["center"][1]
+                    if not _axis_ok:
+                        continue
+                    _far = max(_ends, key=lambda e: abs(e - _rpos))
+                    for _dn in numbers:
+                        if _dn["kind"] != "diameter" or not _dn["value"]:
+                            continue
+                        _dpos = _dn["center"][0] if _d["orient"] == "h" \
+                            else _dn["center"][1]
+                        if abs(_dpos - _far) > 40:
+                            continue
+                        _tot = _rn["value"] + _d["value_mm"] + _dn["value"] / 2
+                        if 0.85 * pixel_length <= _tot <= 1.02 * pixel_length \
+                                and _tot > (annot_max or 0):
+                            _derived = (_tot, _rn["value"], _d["value_mm"],
+                                        _dn["value"])
+            if _derived:
+                length_mm = _derived[0]
+                length_source = "annotated"
+                warnings.append(
+                    f"总长按标注推导 R{_derived[1]:g}+中心距{_derived[2]:g}"
+                    f"+Ø{_derived[3]:g}/2={_derived[0]:g}mm"
+                    f"（像素长轴估算 {pixel_length:.0f}mm 含标注弧撑大）")
+                candidate = None
+            _sl = max(side.w, side.h); _tl = max(top.w, top.h)
+            mismatch = abs(_sl - _tl) / max(_sl, _tl)
+            if _derived:
+                pass
+            elif candidate and (mismatch > 0.15 or
+                              (feat_diam and feat_diam > (annot_max or 0)
+                               and pixel_length > 1.4 * feat_diam)) and \
+                    pixel_length > 1.15 * candidate and \
+                    candidate >= 0.60 * pixel_length:
+                length_mm = candidate
+                length_source = "annotated"
+                warnings.append(f"视图长轴偏差{mismatch:.0%}像素估算"
+                                f" {pixel_length:.0f}mm 不可信，总长取最大"
+                                f"标注/直径 {candidate:g}mm，建议核对原图")
+            else:
+                length_mm = pixel_length
+                if annot_max:
+                    warnings.append(f"最大标注 {annot_max:g}mm 小于像素长轴估算 "
+                                    f"{pixel_length:.0f}mm（多为孔距/中心距），"
+                                    "总长按像素长轴估算")
     else:
         length_source = "annotated"
     side_long, top_long = max(side.w, side.h), max(top.w, top.h)
@@ -1576,6 +1769,8 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
         ln = d["line"]
         row = {"value_mm": d["value_mm"], "orient": d["orient"],
                "span_px": d["span_px"], "conf": d["conf"],
+               "line_px": [int(ln["x0"]), int(ln["y0"]),
+                           int(ln["x1"]), int(ln["y1"])],
                "conf_low": bool(d.get("conf_low")), "source": "annotated"}
         if d["orient"] == "h":
             # 原点按标注所属视图（含左视 front）：线离哪个视图框近算哪个，
@@ -1669,6 +1864,31 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
             row["width_mm"] = round(r["value_mm"])
             row["width_source"] = "annotated"
 
+    # 窄峰值漏采修正：底座/法兰等窄段落在站位之间时，12站位采样
+    # 会漏掉峰值（complex2 底座宽119量成84，48站位才采到）。
+    # 全列包络最大值若在当前峰值1.5倍内，赋给最近站位。
+    for _vp, _key, _scale in ((top_p, "width_mm", view_scales[("top", "v")]),
+                              (side_p, "height_mm", view_scales[("side", "v")])):
+        _t, _b = column_extents(_vp.mask)
+        _ext = _b - _t
+        # 中值滤波（窗宽=站距一半）：真峰值（底座）持续多列，
+        # 尺寸框单列全高包络被滤掉，防峰值虚高（手轮151/压盘346）
+        _win = max(5, _vp.w // (2 * stations))
+        if _win % 2 == 0:
+            _win += 1
+        _ext = ndimage.median_filter(np.nan_to_num(_ext), size=_win,
+                                     mode="nearest")
+        if np.isfinite(_ext).any() and _ext.max() > 0:
+            _i = int(np.nanargmax(_ext))
+            _val = float(_ext[_i] * _scale)
+            _cur = max(s[_key] for s in rows)
+            # 只修漏采明显的窄峰（>25%），小幅虚高不修正
+            # （medium2 高80被尺寸框包络抬到93）
+            if 1.25 * _cur < _val <= 1.5 * _cur:
+                _si = int(round(_i / max(_vp.w - 1, 1) * stations))
+                rows[_si][_key] = round(_val)
+                if _key == "height_mm":
+                    rows[_si]["z_top_mm"] = rows[_si]["z_bottom_mm"] + rows[_si][_key]
     paired_centers = {tuple(d["text_center"]) for d in dims}
     feature_dims = []
     for n in numbers:
@@ -1693,6 +1913,8 @@ def measure(path, length_mm=None, width_mm=None, height_mm=None, stations=12,
             "layout": layout,
             "length_mm": round(length_mm), "length_source": length_source,
             "iou": {"side": round(iou_side, 3), "top": round(iou_top, 3)},
+            "views": {k: [int(v) for v in view.box]
+                      for k, view in views.items()},
             "warnings": warnings,
             "dimensions": dim_rows,           # 配上尺寸线的标注，带坐标区间
             "feature_dimensions": feature_dims,  # Ø/R 等特征标注
